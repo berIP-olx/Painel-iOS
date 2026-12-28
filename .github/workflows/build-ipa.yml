@@ -1,1 +1,117 @@
+name: Build FFCheat (deb + dylib + IPA)
 
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "URL direta do FreeFire.ipa (decrypted). Vazio = usa ipa/*.ipa do repo; sem nenhum = só dylib + deb"
+        required: false
+        default: ""
+  push:
+    branches: [main, master]
+    paths-ignore: ["**/*.md"]
+
+# Makefile precisa estar na raiz do repo (conteúdo de ff-cheat-ipa/ na raiz).
+# Se subir a pasta inteira, troque para: PROJECT_DIR: ff-cheat-ipa
+env:
+  PROJECT_DIR: .
+  TWEAK_NAME: FFCheat
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Instalar toolchain (ldid, gmake, dpkg)
+        run: |
+          brew install ldid make dpkg
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Instalar Theos
+        run: |
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+
+      - name: Compilar .deb (rootless, com substrate)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          make --version | head -1
+          make clean || true
+          make package FINALPACKAGE=1
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp packages/*.deb "$GITHUB_WORKSPACE/out/"
+
+      - name: Compilar dylib p/ sideload (sem dependência de substrate)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          make clean
+          make FINALPACKAGE=1 "${TWEAK_NAME}_LIBRARIES="
+          DYLIB="$(find .theos/obj -name "${TWEAK_NAME}.dylib" -type f | head -1)"
+          test -n "$DYLIB" || { echo "::error::dylib não encontrada"; exit 1; }
+          cp "$DYLIB" "$GITHUB_WORKSPACE/out/${TWEAK_NAME}.dylib"
+          echo "--- otool -L"
+          otool -L "$GITHUB_WORKSPACE/out/${TWEAK_NAME}.dylib"
+          if otool -L "$GITHUB_WORKSPACE/out/${TWEAK_NAME}.dylib" | grep -qi substrate; then
+            echo "::warning::dylib ainda referencia substrate — vai falhar ao carregar em IPA sideloaded sem jailbreak"
+          fi
+
+      - name: Compilar insert_dylib
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          git clone --depth 1 https://github.com/tyilo/insert_dylib.git "$RUNNER_TEMP/insert_dylib"
+          clang -Os -o "$RUNNER_TEMP/bin/insert_dylib" "$RUNNER_TEMP/insert_dylib/insert_dylib/main.c"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Obter FreeFire.ipa
+        id: getipa
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/in"
+          if [ -n "$IPA_URL" ]; then
+            curl -fL --retry 3 -o "$RUNNER_TEMP/in/FreeFire.ipa" "$IPA_URL"
+          else
+            SRC="$(ls ipa/*.ipa 2>/dev/null | head -1 || true)"
+            [ -n "$SRC" ] && cp "$SRC" "$RUNNER_TEMP/in/FreeFire.ipa"
+          fi
+          if [ -f "$RUNNER_TEMP/in/FreeFire.ipa" ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Nenhum IPA de entrada — gerando só dylib + deb"
+          fi
+
+      - name: Injetar dylib no IPA
+        if: steps.getipa.outputs.found == 'true'
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/ipa_work"
+          rm -rf "$WORK"; mkdir -p "$WORK"
+          unzip -q "$RUNNER_TEMP/in/FreeFire.ipa" -d "$WORK"
+
+          APP="$(find "$WORK/Payload" -maxdepth 1 -name '*.app' -type d | head -1)"
+          EXE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+          BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
+          echo "App: $APP | Exec: $EXE | Bundle: $BID"
+          case "$BID" in com.dts.freefireth|com.dts.freefiremax) ;; *) echo "::warning::bundle id é $BID (o tweak só carrega em com.dts.freefireth / com.dts.freefiremax)";; esac
+
+          cp "$GITHUB_WORKSPACE/out/${TWEAK_NAME}.dylib" "$APP/${TWEAK_NAME}.dylib"
+          insert_dylib --all-yes --inplace --strip-codesig \
+            "@executable_path/${TWEAK_NAME}.dylib" "$APP/$EXE"
+
+          otool -L "$APP/$EXE" | grep "${TWEAK_NAME}" \
+            || { echo "::error::load command não foi inserido"; exit 1; }
+
+          ( cd "$WORK" && zip -qry "$GITHUB_WORKSPACE/out/FreeFire_${TWEAK_NAME}_unsigned.ipa" Payload )
+          ls -lh "$GITHUB_WORKSPACE/out"
+
+      - name: Upload artefatos
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.TWEAK_NAME }}-build
+          path: out/*
+          if-no-files-found: error
